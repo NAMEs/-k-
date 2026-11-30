@@ -256,6 +256,13 @@ def load_fonts(serif_bold=None, serif_reg=None, sans_bold=None, scale=1.0):
         "end_name":  ImageFont.truetype(sb, int(round(82 * scale))),
         "end_years": ImageFont.truetype(sr, int(round(28 * scale))),
         "end_meta":  ImageFont.truetype(sr, int(round(14 * scale))),
+        "cover_name":  ImageFont.truetype(sb, int(round(112 * scale))),
+        "cover_hook":  ImageFont.truetype(sb, int(round(50 * scale))),
+        "cover_tag":   ImageFont.truetype(sr, int(round(17 * scale))),
+        "cover_meta":  ImageFont.truetype(sr, int(round(15 * scale))),
+        "cover_kick":  ImageFont.truetype(sr, int(round(18 * scale))),
+        "cover_sign":  ImageFont.truetype(sb, int(round(26 * scale))),
+        "cover_sub":   ImageFont.truetype(sr, int(round(24 * scale))),
     }
 
 
@@ -358,6 +365,86 @@ def draw_blurred_headline(pil_img, lines, alpha, blur_r, font, scale=1.0):
     if blur_r > 0.3:
         layer = layer.filter(ImageFilter.GaussianBlur(radius=blur_r * scale))
     pil_img.alpha_composite(layer, (0, int(round(142 * scale))))
+
+
+
+def make_cover_layer(cfg, fonts, closes, W, H):
+    """封面层：整层不透明（自带背景合成），下半为纸面，承载标题 / 钩子 / 标签。"""
+    cover = cfg.get("cover") or {}
+    meta = cfg["meta"]
+    paper = BG_PALETTE["neutral"]
+    yy = np.arange(HP, dtype=np.float32) / SCALE
+
+    base = np.ones((HP, WP, 3), dtype=np.float32) * np.array(paper, dtype=np.float32)[None, None, :]
+    if THEME["bg_image"] is not None:
+        m = np.clip(THEME["bg_mask"] * 1.62 + 0.05, 0.0, 1.0)
+        base = base * (1.0 - m) + THEME["bg_image"] * m
+
+    # 顶部纸带（压住品牌行）
+    band = np.where(yy < 92.0, 0.88, np.clip(0.88 * (1.0 - (yy - 92.0) / 26.0), 0.0, 0.88))
+    # 下半纸面
+    panel = np.clip((yy - 596.0) / 30.0, 0.0, 1.0) * 0.99
+    a_over = np.maximum(band, panel)[:, None, None]
+    base = base * (1.0 - a_over) + np.array(paper, dtype=np.float32)[None, None, :] * a_over
+
+    arr = np.zeros((HP, WP, 4), dtype=np.uint8)
+    arr[..., :3] = np.clip(base, 0, 255).astype(np.uint8)
+    arr[..., 3] = 255
+    layer = Image.fromarray(arr, mode="RGBA")
+    d = ScaledDraw(layer, "RGBA", SCALE)
+    M = 56
+
+    # 顶栏品牌
+    lab = THEME["label"]
+    d.text((48, 46), lab, font=fonts["top_l"], fill=(*COLORS["ink"], 240))
+    lb = d.textbbox((0, 0), lab, font=fonts["top_l"])
+    d.ellipse([48 + (lb[2] - lb[0]) + 9, 55, 48 + (lb[2] - lb[0]) + 15, 61], fill=(*COLORS["red"], 240))
+    rb = d.textbbox((0, 0), meta["code_tag"], font=fonts["top_r"])
+    d.text((W - 48 - (rb[2] - rb[0]), 49), meta["code_tag"], font=fonts["top_r"], fill=(*COLORS["ink_light"], 240))
+
+    # 人生曲线剪影（画面区）
+    x0, x1, y0, y1 = 66, W - 66, 168, 508
+    n = len(closes)
+    lo, hi = min(closes), max(closes)
+    span = max(1.0, hi - lo)
+    pts = [(x0 + (k / (n - 1)) * (x1 - x0), y1 - ((c - lo) / span) * (y1 - y0)) for k, c in enumerate(closes)]
+    d.line(pts, fill=(*COLORS["ink"], 168), width=2)
+    ex, ey = pts[-1]
+    d.ellipse([ex - 22, ey - 22, ex + 22, ey + 22], fill=(246, 206, 102, 90))
+    d.ellipse([ex - 6, ey - 6, ex + 6, ey + 6], fill=(255, 250, 232, 255), outline=(*COLORS["gold_bright"], 255), width=2)
+    eb = d.textbbox((0, 0), fmt_yr(int(meta["death_year"])), font=fonts["axis"])
+    d.text((ex - (eb[2] - eb[0]) / 2, ey + 16), fmt_yr(int(meta["death_year"])), font=fonts["axis"], fill=(*COLORS["ink_sub"], 220))
+    d.text((pts[0][0] - 4, pts[0][1] + 14), fmt_yr(int(meta["birth_year"])), font=fonts["axis"], fill=(*COLORS["ink_sub"], 200))
+
+    # 纸面：生卒 / 姓名 / 号 / 钩子 / 标签 / 提示
+    d.text((M, 636), f"{fmt_yr(int(meta['birth_year']))} — {fmt_yr(int(meta['death_year']))}",
+           font=fonts["cover_meta"], fill=(*COLORS["ink_sub"], 240))
+    d.text((M, 676), meta["name_spaced"], font=fonts["cover_name"], fill=(*COLORS["ink"], 255))
+    d.text((M + 4, 838), meta["subtitle"], font=fonts["cover_sub"], fill=(*COLORS["ink_sub"], 235))
+    d.line([(M, 892), (W - M, 892)], fill=(*COLORS["ink"], 48), width=1)
+
+    for i, runs in enumerate(cover.get("hook", [])):
+        x = M
+        for txt, col in runs:
+            d.text((x, 930 + i * 78), txt, font=fonts["cover_hook"], fill=(*COLORS[col], 255))
+            tb = d.textbbox((0, 0), txt, font=fonts["cover_hook"])
+            x += tb[2] - tb[0]
+
+    tx, ty = M, 1104
+    for tag in cover.get("tags", []):
+        tb = d.textbbox((0, 0), tag, font=fonts["cover_tag"])
+        w = (tb[2] - tb[0]) + 30
+        if tx + w > W - M:
+            break
+        d.rounded_rectangle([tx, ty, tx + w, ty + 40], radius=20, outline=(*COLORS["ink"], 62), width=1)
+        d.text((tx + 15, ty + 8), tag, font=fonts["cover_tag"], fill=(*COLORS["ink_sub"], 245))
+        tx += w + 10
+
+    kick = cover.get("kicker", "116 秒 · 看完他的一生")
+    d.text((M, 1192), kick, font=fonts["cover_kick"], fill=(*COLORS["ink"], 235))
+    kb = d.textbbox((0, 0), kick, font=fonts["cover_kick"])
+    d.text((M + (kb[2] - kb[0]) + 14, 1190), "→", font=fonts["cover_kick"], fill=(*COLORS["red"], 235))
+    return layer
 
 
 def draw_stamp_with_ring(img_pil, draw, text, style, cx, cy, angle, dt_since, total_dur, fonts):
@@ -469,7 +556,10 @@ def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None,
     ma = [sum(closes[max(0, i - 5):i + 1]) / (i - max(0, i - 5) + 1) for i in range(num_c)]
     fonts = load_fonts(serif_bold=font_serif, serif_reg=font_serif, sans_bold=font_sans, scale=SCALE)
 
-    preview_secs = [8.0, 36.8, 48.8, 67.0, 103.0, 113.5]
+    cover = cfg.get("cover")
+    cover_cache = {"layer": None}
+
+    preview_secs = [0.9, 8.0, 36.8, 48.8, 67.0, 103.0, 113.5]
     preview_frames = {int(s * FPS): s for s in preview_secs}
 
     cmd = [
@@ -518,9 +608,16 @@ def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None,
         mode, mood = st["mode"], st["mood"]
         tgt_bg = BG_PALETTE.get(mood, BG_PALETTE["neutral"])
         cur_bg = cur_bg * 0.90 + tgt_bg * 0.10
+        cov_a = 0.0
+        if cover and t_sec < float(cover.get("dur", 2.45)):
+            fa = min(1.0, t_sec / 0.20)
+            fo = min(1.0, max(0.0, (float(cover.get("dur", 2.45)) - t_sec) / 0.40))
+            cov_a = min(fa, fo)
         frame = np.ones((HP, WP, 3), dtype=np.float32) * cur_bg[None, None, :]
         if THEME["bg_image"] is not None:
             m = THEME["bg_mask"]
+            if cov_a > 0.01:
+                m = np.clip(m * (1.0 + 0.60 * cov_a) + 0.06 * cov_a, 0.0, 1.0)
             frame = frame * (1.0 - m) + THEME["bg_image"] * m
         if mode == "end_card":
             # Feather a paper veil behind the closing typography so the art never
@@ -750,6 +847,15 @@ def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None,
                 if cur_yr_reached >= ty_yr or ty_yr == birth_yr or mode != "kline":
                     tx = int(SL_L + ((ty_yr - birth_yr) / max(1, death_yr - birth_yr)) * (SL_R - SL_L))
                     draw.text((tx - 18, SL_Y + 16), fmt_yr(ty_yr), font=fonts["axis"], fill=(*COLORS["ink_light"], 215))
+
+        if cov_a > 0.01:
+            if cover_cache["layer"] is None:
+                cover_cache["layer"] = make_cover_layer(cfg, fonts, closes, W, H)
+            lay = np.array(cover_cache["layer"], dtype=np.float32)
+            a = (lay[..., 3:4] / 255.0) * cov_a
+            base = np.array(pil_img.convert("RGB"), dtype=np.float32)
+            comp = base * (1.0 - a) + lay[..., :3] * a
+            pil_img = Image.fromarray(np.clip(comp, 0, 255).astype(np.uint8), mode="RGB")
 
         out_rgb = np.array(pil_img.convert("RGB"))
         if preview_dir and f_idx in preview_frames:
