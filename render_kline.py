@@ -37,7 +37,57 @@ try:
 except ImportError:
     HAS_SCIPY = False
 
-W, H = 720, 1280
+W, H = 720, 1280          # logical layout space: every drawing coordinate lives here
+SCALE = 1.0               # output supersample factor (1.5 -> 1080x1920)
+WP, HP = W, H             # physical pixel size of the rendered frames
+
+
+def set_scale(scale):
+    """Render the same 720x1280 layout at scale x resolution (1.5 -> 1080x1920)."""
+    global SCALE, WP, HP
+    SCALE = max(1.0, float(scale))
+    WP, HP = int(round(W * SCALE)), int(round(H * SCALE))
+
+
+class ScaledDraw:
+    """ImageDraw proxy: accepts logical 720x1280 coordinates, draws at SCALE."""
+
+    def __init__(self, image, mode="RGBA", scale=1.0):
+        self._d = ImageDraw.Draw(image) if mode is None else ImageDraw.Draw(image, mode)
+        self.s = scale
+
+    def _pt(self, xy):
+        s = self.s
+        if isinstance(xy, (list, tuple)):
+            if xy and isinstance(xy[0], (list, tuple)):
+                return [(p[0] * s, p[1] * s) for p in xy]
+            return [v * s for v in xy]
+        return xy
+
+    def _w(self, kw):
+        if kw.get("width"):
+            kw["width"] = max(1, int(round(kw["width"] * self.s)))
+        return kw
+
+    def text(self, xy, text, **kw):
+        return self._d.text(self._pt(xy), text, **kw)
+
+    def textbbox(self, xy, *a, **kw):
+        b = self._d.textbbox(self._pt(xy), *a, **kw)
+        return tuple(v / self.s for v in b) if self.s != 1.0 else b
+
+    def line(self, xy, **kw):
+        return self._d.line(self._pt(xy), **self._w(kw))
+
+    def ellipse(self, xy, **kw):
+        return self._d.ellipse(self._pt(xy), **self._w(kw))
+
+    def rectangle(self, xy, **kw):
+        return self._d.rectangle(self._pt(xy), **self._w(kw))
+
+    def rounded_rectangle(self, xy, radius=0, **kw):
+        return self._d.rounded_rectangle(self._pt(xy), radius * self.s, **self._w(kw))
+
 
 def fmt_yr(y):
     y = int(y)
@@ -71,6 +121,56 @@ COLORS = {
     "green":        (34, 146, 98),
     "green_soft":   (108, 178, 146),
 }
+
+# ---- Per-config theme state (populated by apply_theme from cfg["theme"]) ----
+THEME = {"label": "人生 K 线", "bg_image": None, "bg_mask": None}
+
+
+def _rgb(v):
+    return tuple(int(round(float(x))) for x in v)
+
+
+def apply_theme(cfg, base_dir="."):
+    """Recolor the palette and load optional background art declared in cfg["theme"].
+
+    Supported keys:
+      colors   - overrides for any COLORS entry (ink, ink_sub, ink_light, rule,
+                 gold, gold_bright, red, red_soft, green, green_soft)
+      bg       - overrides for any BG_PALETTE mood (neutral, warm, mint, gold)
+      label    - top-left brand text (default "人生 K 线")
+      bg_image - path (absolute, or relative to the config file) to 9:16 art
+      bg_alpha - strength of the art layer, default 0.34
+    """
+    th = cfg.get("theme") or {}
+    for key, val in (th.get("colors") or {}).items():
+        if key in COLORS:
+            COLORS[key] = _rgb(val)
+    for key, val in (th.get("bg") or {}).items():
+        if key in BG_PALETTE:
+            BG_PALETTE[key] = np.array([float(x) for x in val], dtype=np.float32)
+    THEME["label"] = th.get("label", "人生 K 线")
+    THEME["bg_image"] = None
+    THEME["bg_mask"] = None
+
+    path = th.get("bg_image")
+    if not path:
+        return
+    p = path if os.path.isabs(path) else os.path.join(base_dir, path)
+    if not os.path.isfile(p):
+        print(f"[theme] background art not found, skipping: {p}")
+        return
+    alpha = float(th.get("bg_alpha", 0.34))
+    art = np.asarray(Image.open(p).convert("RGB").resize((WP, HP), Image.Resampling.LANCZOS),
+                     dtype=np.float32)
+    # Keep the chart band legible: full art strength top/bottom, washed out behind candles.
+    yy = np.linspace(0.0, 1.0, HP, dtype=np.float32)[:, None]
+    edge = np.clip(np.abs(yy - 0.55) / 0.26, 0.0, 1.0)
+    prof = 0.38 + 0.62 * edge
+    # Protect the volume band and timeline slider from busy art.
+    prof = prof * (1.0 - 0.34 * np.clip((yy - 0.70) / 0.10, 0.0, 1.0))
+    prof = prof * (1.0 - 0.22 * np.clip((yy - 0.90) / 0.08, 0.0, 1.0))
+    THEME["bg_image"] = art
+    THEME["bg_mask"] = (alpha * prof)[:, :, None].astype(np.float32)
 
 
 def find_font(candidates, fc_query=None):
@@ -107,7 +207,7 @@ def find_font(candidates, fc_query=None):
     )
 
 
-def load_fonts(serif_bold=None, serif_reg=None, sans_bold=None):
+def load_fonts(serif_bold=None, serif_reg=None, sans_bold=None, scale=1.0):
     sb = find_font([
         serif_bold,
         "/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc",
@@ -137,25 +237,25 @@ def load_fonts(serif_bold=None, serif_reg=None, sans_bold=None):
         sb,
     ], fc_query="style=Bold")
     return {
-        "top_l":     ImageFont.truetype(sb, 21),
-        "top_r":     ImageFont.truetype(sr, 16),
-        "head":      ImageFont.truetype(sb, 50),
-        "name":      ImageFont.truetype(sb, 38),
-        "title_sub": ImageFont.truetype(sr, 18),
-        "price":     ImageFont.truetype(sr, 62),
-        "pill":      ImageFont.truetype(nsb, 17),
-        "sub":       ImageFont.truetype(sr, 15),
-        "year_r":    ImageFont.truetype(sr, 20),
-        "note_r":    ImageFont.truetype(sr, 15),
-        "axis":      ImageFont.truetype(sr, 14),
-        "pin":       ImageFont.truetype(sr, 16),
-        "peak_pin":  ImageFont.truetype(sr, 16),
-        "price_tag": ImageFont.truetype(nsb, 16),
-        "stamp":     ImageFont.truetype(sb, 34),
-        "quote_src": ImageFont.truetype(sr, 19),
-        "end_name":  ImageFont.truetype(sb, 82),
-        "end_years": ImageFont.truetype(sr, 28),
-        "end_meta":  ImageFont.truetype(sr, 14),
+        "top_l":     ImageFont.truetype(sb, int(round(21 * scale))),
+        "top_r":     ImageFont.truetype(sr, int(round(16 * scale))),
+        "head":      ImageFont.truetype(sb, int(round(50 * scale))),
+        "name":      ImageFont.truetype(sb, int(round(38 * scale))),
+        "title_sub": ImageFont.truetype(sr, int(round(18 * scale))),
+        "price":     ImageFont.truetype(sr, int(round(62 * scale))),
+        "pill":      ImageFont.truetype(nsb, int(round(17 * scale))),
+        "sub":       ImageFont.truetype(sr, int(round(15 * scale))),
+        "year_r":    ImageFont.truetype(sr, int(round(20 * scale))),
+        "note_r":    ImageFont.truetype(sr, int(round(15 * scale))),
+        "axis":      ImageFont.truetype(sr, int(round(14 * scale))),
+        "pin":       ImageFont.truetype(sr, int(round(16 * scale))),
+        "peak_pin":  ImageFont.truetype(sr, int(round(16 * scale))),
+        "price_tag": ImageFont.truetype(nsb, int(round(16 * scale))),
+        "stamp":     ImageFont.truetype(sb, int(round(34 * scale))),
+        "quote_src": ImageFont.truetype(sr, int(round(19 * scale))),
+        "end_name":  ImageFont.truetype(sb, int(round(82 * scale))),
+        "end_years": ImageFont.truetype(sr, int(round(28 * scale))),
+        "end_meta":  ImageFont.truetype(sr, int(round(14 * scale))),
     }
 
 
@@ -226,9 +326,11 @@ def ease_out_back(x):
     return 1 + c3 * ((x - 1) ** 3) + c1 * ((x - 1) ** 2)
 
 
-def draw_soft_radial_glow(buf, cx, cy, radius, color, strength=0.35):
-    x0, x1 = max(0, int(cx - radius)), min(W, int(cx + radius + 1))
-    y0, y1 = max(0, int(cy - radius)), min(H, int(cy + radius + 1))
+def draw_soft_radial_glow(buf, cx, cy, radius, color, strength=0.35, scale=1.0):
+    cx, cy, radius = cx * scale, cy * scale, radius * scale
+    BH, BW = buf.shape[0], buf.shape[1]
+    x0, x1 = max(0, int(cx - radius)), min(BW, int(cx + radius + 1))
+    y0, y1 = max(0, int(cy - radius)), min(BH, int(cy + radius + 1))
     if x1 <= x0 or y1 <= y0:
         return
     yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
@@ -238,11 +340,11 @@ def draw_soft_radial_glow(buf, cx, cy, radius, color, strength=0.35):
     buf[y0:y1, x0:x1] = buf[y0:y1, x0:x1] * (1.0 - g[:, :, None]) + col * g[:, :, None]
 
 
-def draw_blurred_headline(pil_img, lines, alpha, blur_r, font):
+def draw_blurred_headline(pil_img, lines, alpha, blur_r, font, scale=1.0):
     if alpha <= 0.02:
         return
-    layer = Image.new("RGBA", (W, 210), (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
+    layer = Image.new("RGBA", (int(round(W * scale)), int(round(210 * scale))), (0, 0, 0, 0))
+    d = ScaledDraw(layer, None, scale)
     a_int = int(255 * max(0.0, min(1.0, alpha)))
     yc = 18
     for line_segs in lines:
@@ -254,8 +356,8 @@ def draw_blurred_headline(pil_img, lines, alpha, blur_r, font):
             xc += (sb[2] - sb[0])
         yc += 68
     if blur_r > 0.3:
-        layer = layer.filter(ImageFilter.GaussianBlur(radius=blur_r))
-    pil_img.alpha_composite(layer, (0, 142))
+        layer = layer.filter(ImageFilter.GaussianBlur(radius=blur_r * scale))
+    pil_img.alpha_composite(layer, (0, int(round(142 * scale))))
 
 
 def draw_stamp_with_ring(img_pil, draw, text, style, cx, cy, angle, dt_since, total_dur, fonts):
@@ -286,18 +388,19 @@ def draw_stamp_with_ring(img_pil, draw, text, style, cx, cy, angle, dt_since, to
     bg, border, fg = styles.get(style, styles["ink"])
 
     bw, bh = 166, 68
-    card = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
-    d = ImageDraw.Draw(card)
+    ss = float(SCALE)
+    card = Image.new("RGBA", (int(round(bw * ss)), int(round(bh * ss))), (0, 0, 0, 0))
+    d = ScaledDraw(card, None, ss)
     d.rounded_rectangle([2, 2, bw - 3, bh - 3], radius=8, fill=bg, outline=border, width=2)
     d.rounded_rectangle([7, 7, bw - 8, bh - 8], radius=5, outline=border, width=1)
     bbox = d.textbbox((0, 0), text, font=fonts["stamp"])
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
     d.text(((bw - tw) // 2 - bbox[0], (bh - th) // 2 - bbox[1] - 2), text, font=fonts["stamp"], fill=fg)
 
-    nw, nh = max(10, int(bw * scale)), max(10, int(bh * scale))
+    nw, nh = max(10, int(card.width * scale)), max(10, int(card.height * scale))
     card = card.resize((nw, nh), Image.Resampling.BICUBIC)
     card = card.rotate(angle, expand=True, resample=Image.Resampling.BICUBIC)
-    img_pil.alpha_composite(card, (int(cx - card.width // 2), int(cy - card.height // 2)))
+    img_pil.alpha_composite(card, (int(cx * ss - card.width // 2), int(cy * ss - card.height // 2)))
 
 
 def build_dataset(cfg, onset, env_sr):
@@ -348,6 +451,7 @@ def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None,
         os.makedirs(preview_dir, exist_ok=True)
 
     meta = cfg["meta"]
+    apply_theme(cfg, cfg.get("_base_dir", "."))
     chapters = cfg["chapters"]
     stamps = cfg["stamps"]
     post = cfg["posthumous"]
@@ -363,7 +467,7 @@ def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None,
     num_c = len(candles)
     closes = [c[4] for c in candles]
     ma = [sum(closes[max(0, i - 5):i + 1]) / (i - max(0, i - 5) + 1) for i in range(num_c)]
-    fonts = load_fonts(serif_bold=font_serif, serif_reg=font_serif, sans_bold=font_sans)
+    fonts = load_fonts(serif_bold=font_serif, serif_reg=font_serif, sans_bold=font_sans, scale=SCALE)
 
     preview_secs = [8.0, 36.8, 48.8, 67.0, 103.0, 113.5]
     preview_frames = {int(s * FPS): s for s in preview_secs}
@@ -371,7 +475,7 @@ def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None,
     cmd = [
         "ffmpeg", "-y",
         "-f", "rawvideo", "-vcodec", "rawvideo",
-        "-s", f"{W}x{H}", "-pix_fmt", "rgb24", "-r", str(FPS), "-i", "-",
+        "-s", f"{WP}x{HP}", "-pix_fmt", "rgb24", "-r", str(FPS), "-i", "-",
     ]
     if real_audio and os.path.isfile(real_audio):
         cmd += ["-i", real_audio, "-c:v", "libx264", "-preset", "medium", "-crf", str(crf),
@@ -414,12 +518,23 @@ def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None,
         mode, mood = st["mode"], st["mood"]
         tgt_bg = BG_PALETTE.get(mood, BG_PALETTE["neutral"])
         cur_bg = cur_bg * 0.90 + tgt_bg * 0.10
-        frame = np.ones((H, W, 3), dtype=np.float32) * cur_bg[None, None, :]
+        frame = np.ones((HP, WP, 3), dtype=np.float32) * cur_bg[None, None, :]
+        if THEME["bg_image"] is not None:
+            m = THEME["bg_mask"]
+            frame = frame * (1.0 - m) + THEME["bg_image"] * m
+        if mode == "end_card":
+            # Feather a paper veil behind the closing typography so the art never
+            # fights the name / years / credits.
+            vy = np.arange(HP, dtype=np.float32) / SCALE
+            veil = (np.clip((vy - 470.0) / 60.0, 0.0, 1.0)
+                    * np.clip((800.0 - vy) / 60.0, 0.0, 1.0))[:, None, None] * 0.72
+            frame = frame * (1.0 - veil) + cur_bg[None, None, :] * veil
 
         if mood in ("warm", "gold") or mode == "end_card":
             rad_str = 0.22 if mode != "end_card" else 0.58 * ease_out_cubic(min(1.0, st["u"] / 0.35))
             draw_soft_radial_glow(frame, W * 0.5, 520 if mode == "end_card" else 120,
-                                  280 if mode == "end_card" else 420, (255, 236, 182), strength=rad_str)
+                                  280 if mode == "end_card" else 420, (255, 236, 182), strength=rad_str,
+                                  scale=SCALE)
 
         cur_k = int(np.searchsorted(bt_arr, t_sec, side="right")) - 1
         if cur_k < 0:
@@ -445,13 +560,16 @@ def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None,
             step_x = (CH_R - CH_L) / cur_slots
             last_cx = CH_L + (cur_k + 0.5) * step_x
             last_cy = CH_B - ((disp_val - cur_ymin) / max(1.0, cur_ymax - cur_ymin)) * (CH_B - CH_T)
-            draw_soft_radial_glow(frame, last_cx, last_cy, 44, (230, 82, 68) if pct >= 0 else (56, 172, 120), strength=0.34)
+            draw_soft_radial_glow(frame, last_cx, last_cy, 44, (230, 82, 68) if pct >= 0 else (56, 172, 120), strength=0.34, scale=SCALE)
 
         pil_img = Image.fromarray(np.clip(frame, 0, 255).astype(np.uint8), mode="RGB").convert("RGBA")
-        draw = ImageDraw.Draw(pil_img, "RGBA")
+        draw = ScaledDraw(pil_img, "RGBA", SCALE)
 
-        draw.text((48, 46), "人生 K 线", font=fonts["top_l"], fill=(*COLORS["ink"], 235))
-        draw.ellipse([146, 55, 152, 61], fill=(*COLORS["red"], 235))
+        top_label = THEME["label"]
+        draw.text((48, 46), top_label, font=fonts["top_l"], fill=(*COLORS["ink"], 235))
+        lb = draw.textbbox((0, 0), top_label, font=fonts["top_l"])
+        dot_x = 48 + (lb[2] - lb[0]) + 9
+        draw.ellipse([dot_x, 55, dot_x + 6, 61], fill=(*COLORS["red"], 235))
         rb = draw.textbbox((0, 0), meta["code_tag"], font=fonts["top_r"])
         draw.text((W - 48 - (rb[2] - rb[0]), 49), meta["code_tag"], font=fonts["top_r"], fill=(*COLORS["ink_light"], 235))
         draw.line([(48, 86), (W - 48, 86)], fill=(*COLORS["rule"], 220), width=1)
@@ -470,7 +588,7 @@ def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None,
             draw.text(((W - (m1b[2] - m1b[0])) // 2, 725), m1, font=fonts["end_meta"], fill=(*COLORS["ink_light"], a_sub))
             draw.text(((W - (m2b[2] - m2b[0])) // 2, 750), m2, font=fonts["end_meta"], fill=(*COLORS["ink_light"], int(a_sub * 0.8)))
         else:
-            draw_blurred_headline(pil_img, st["lines"], st["text_alpha"], st["blur_r"], fonts["head"])
+            draw_blurred_headline(pil_img, st["lines"], st["text_alpha"], st["blur_r"], fonts["head"], scale=SCALE)
             if mode == "post_quote":
                 qb = draw.textbbox((0, 0), st["note"], font=fonts["quote_src"])
                 draw.text((W - 56 - (qb[2] - qb[0]), 294), st["note"], font=fonts["quote_src"], fill=(*COLORS["ink_sub"], int(255 * st["text_alpha"])))
@@ -488,7 +606,7 @@ def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None,
                 cur_leg_yr = int(death_yr + (legacy_yr - death_yr) * u_leg)
                 if cur_leg_yr == 0: cur_leg_yr = 1
                 yr_label = f"{fmt_yr(cur_leg_yr)}年 · 身后{years_span(death_yr, cur_leg_yr)}年"
-                metric_sub, show_price = "史评影响 · 示意", False
+                metric_sub, show_price = meta.get("legacy_metric_label", "后世影响"), False
 
             draw.text((48, 362), meta["name_spaced"], font=fonts["name"], fill=(*COLORS["ink"], 248))
             draw.text((196, 378), meta["subtitle"], font=fonts["title_sub"], fill=(*COLORS["ink_light"], 230))
@@ -572,7 +690,7 @@ def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None,
                 draw.rounded_rectangle([CH_R + 16, int(last_cy) - 14, W - 36, int(last_cy) + 14], radius=5, fill=(*pcol, 245))
                 tb = draw.textbbox((0, 0), tag_str, font=fonts["price_tag"])
                 draw.text((CH_R + 16 + ((W - 36 - (CH_R + 16)) - (tb[2] - tb[0])) // 2, int(last_cy) - 10), tag_str, font=fonts["price_tag"], fill=(255, 252, 248, 255))
-                draw.text((48, VOL_T - 30), "事件波动 · 示意", font=fonts["sub"], fill=(*COLORS["ink_light"], 215))
+                draw.text((48, VOL_T - 30), meta.get("volume_label", "事件波动"), font=fonts["sub"], fill=(*COLORS["ink_light"], 215))
                 draw.line([(CH_L, VOL_B), (CH_R, VOL_B)], fill=(*COLORS["rule"], 200), width=1)
             else:
                 u_shift = 0.0 if mode == "post_stop" else ease_in_out_cubic(min(1.0, st["u"] / 0.25)) if mode == "post_legacy" else 1.0
@@ -611,7 +729,7 @@ def render(cfg, audio_path, out_path, preview_dir=None, crf=24, font_serif=None,
                     draw.text((ex - 22, ey - 32), fmt_yr(cur_leg_yr), font=fonts["pin"], fill=(*COLORS["gold"], arc_a))
                     if u_grow > 0.42:
                         mp = arc_pts[len(arc_pts) // 2]
-                        draw.text((mp[0] + 12, mp[1] + 6), "史评 · 示意", font=fonts["sub"], fill=(*COLORS["gold"], 205))
+                        draw.text((mp[0] + 12, mp[1] + 6), meta.get("legacy_note", "影响延续"), font=fonts["sub"], fill=(*COLORS["gold"], 205))
 
             for st_t0, st_t1, st_txt, st_style, scx, scy, sang in stamps:
                 if st_t0 <= t_sec <= st_t1:
@@ -656,9 +774,20 @@ def main():
     p.add_argument("--crf", type=int, default=24, help="H.264 CRF quality (default: 24)")
     p.add_argument("--font-serif", default="", help="Optional explicit serif CJK font path")
     p.add_argument("--font-sans", default="", help="Optional explicit sans CJK font path")
+    p.add_argument("--bg-image", default="", help="Override theme background art (9:16 image)")
+    p.add_argument("--bg-alpha", type=float, default=-1.0, help="Override theme background strength")
+    p.add_argument("--scale", type=float, default=1.0,
+                   help="Resolution factor over the 720x1280 layout (1.5 = 1080x1920)")
     args = p.parse_args()
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = json.load(f)
+    cfg["_base_dir"] = os.path.dirname(os.path.abspath(args.config))
+    set_scale(args.scale)
+    theme = cfg.setdefault("theme", {})
+    if args.bg_image:
+        theme["bg_image"] = args.bg_image
+    if args.bg_alpha >= 0:
+        theme["bg_alpha"] = args.bg_alpha
     render(cfg, args.audio, args.out, args.previews or None, args.crf,
            args.font_serif or None, args.font_sans or None)
 
